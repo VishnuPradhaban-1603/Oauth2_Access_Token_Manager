@@ -1,0 +1,12 @@
+# Secrets: never commit these
+.env
+secret.key
+encrypted_tokens.json
+*.db
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.egg-info/
+.DS_Store
