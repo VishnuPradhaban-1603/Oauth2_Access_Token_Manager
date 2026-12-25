@@ -1,118 +1,69 @@
-from fastapi import FastAPI, Request
+"""Web server for the authorization flow: python -m oauth_token_manager.server"""
+import logging
+from html import escape
+
+import uvicorn
+from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-import requests
-from cryptography.fernet import Fernet
-import json
-import os
-from sendgrid import SendGridAPIClient
-from sendgrid.helpers.mail import Mail
 
-app = FastAPI()
+from oauth_token_manager.config import ConfigError, load_settings
+from oauth_token_manager.email_sender import build_authorization_email, send_email
+from oauth_token_manager.oauth import TokenExchangeError, build_authorization_url, exchange_code
+from oauth_token_manager.storage import TokenStore
 
-# ------------------- ENCRYPTION SETUP -------------------
-with open("secret.key", "rb") as f:
-    key = f.read()
-
-fernet = Fernet(key)
-
-# ------------------- CONFIG -------------------
-CLIENT_ID = ""  #--> your app client id goes here
-CLIENT_SECRET = ""#--> your app client secret goes here
-REDIRECT_URI = ""   #--> your app redirect URI goes here
-TOKEN_URL = ""   # ---> your token url goes here for example for google oauth authorization, this will be token_url https://oauth2.googleapis.com/token
+logger = logging.getLogger(__name__)
 
 
+def create_app(settings, store):
+    app = FastAPI(title="OAuth2 Access Token Manager")
 
-SENDGRID_API_KEY = ""  # sendgrip_Api_Key or any email delivery client api key goes here
-SENDER_EMAIL = ""    # Emaild Id --> This email id should be the one for which the email delivery client's api is generated.
-CLIENT_EMAIL = ""# Emaild Id 
+    @app.get("/send-auth-email", response_class=HTMLResponse)
+    def send_auth_email():
+        link = build_authorization_url(settings.auth_url, settings.client_id, settings.redirect_uri,
+                                       settings.scope, store.create_state())
+        subject, html = build_authorization_email(settings.company_name, link)
+        try:
+            send_email(settings.sendgrid_api_key, settings.sender_email, settings.client_email, subject, html)
+        except Exception as error:  # SendGrid raises many different error types
+            logger.error("Could not send email: %s", error)
+            return HTMLResponse("❌ Failed to send email. See the server log.", status_code=502)
+        return HTMLResponse(f"✅ Authorization email sent to {escape(settings.client_email)}.")
 
-# ------------------- SEND AUTH EMAIL -------------------
-@app.get("/send-auth-email", response_class=HTMLResponse)
-async def send_auth_email():
-    auth_url = (
-        "https://accounts.google.com/o/oauth2/v2/auth"
-        f"?client_id={CLIENT_ID}"
-        f"&redirect_uri={REDIRECT_URI}"
-        "&response_type=code"
-        "&scope=https://www.googleapis.com/auth/drive.readonly"
-        "&access_type=offline"
-        "&prompt=consent"
-    )
+    @app.get("/", response_class=HTMLResponse)
+    def handle_oauth_redirect(code: str = "", state: str = "", error: str = ""):
+        if error:
+            return HTMLResponse(f"❌ Authorization was not granted: {escape(error)}", status_code=400)
+        if not code:
+            return HTMLResponse("❌ No code found in request. Use /send-auth-email first.", status_code=400)
+        if not store.is_valid_state(state):
+            return HTMLResponse("❌ This link is invalid or expired. Request a new email.", status_code=400)
+        try:
+            tokens = exchange_code(settings.token_url, settings.client_id, settings.client_secret,
+                                   settings.redirect_uri, code)
+        except TokenExchangeError as failure:
+            logger.error("Token exchange failed: %s", failure)
+            return HTMLResponse(f"❌ Token exchange failed: {escape(str(failure))}", status_code=502)
 
-    subject = "Action Required: Authorize Propeller to Access Your Google Account"
-    body = f"""
-    <p>Dear Client,</p>
-    <p>To ensure uninterrupted syncing, please authorize Propeller to securely access your Google account.</p>
-    <p>
-        <a href="{auth_url}" style="
-            background-color: #28a745;
-            color: white;
-            padding: 10px 15px;
-            text-decoration: none;
-            border-radius: 5px;
-            font-weight: bold;">
-            Click here to Authorize Now
-        </a>
-    </p>
-    <p>This process will take only 2-3 minutes.</p>
-    <p>Thank you,<br>Propeller Team</p>
-    """
+        store.save(tokens["access_token"], tokens.get("refresh_token"))
+        logger.info("Tokens saved to %s", store.tokens_file)
+        if not tokens.get("refresh_token"):
+            logger.warning("The provider did not send a refresh token")
+        return HTMLResponse("✅ Tokens saved securely. You can close this page.")
 
-    message = Mail(
-        from_email=SENDER_EMAIL,
-        to_emails=CLIENT_EMAIL,
-        subject=subject,
-        html_content=body
-    )
+    return app
 
+
+def main():
+    logging.basicConfig(level=logging.INFO)
     try:
-        sg = SendGridAPIClient(SENDGRID_API_KEY)
-        response = sg.send(message)
-        print(f"✅ Email sent: Status Code {response.status_code}")
-        return HTMLResponse(content=f"✅ Authorization email sent successfully to {CLIENT_EMAIL}.", status_code=200)
-    except Exception as e:
-        print(f"❌ Failed to send email: {e}")
-        return HTMLResponse(content=f"❌ Failed to send email: {e}", status_code=500)
+        app = create_app(load_settings(), TokenStore.from_key_file())
+    except ConfigError as error:
+        raise SystemExit(str(error))
+    except FileNotFoundError:
+        raise SystemExit("secret.key not found. Run: python -m oauth_token_manager.generate_key")
+    # The access log would print authorization codes, so it is off.
+    uvicorn.run(app, host="127.0.0.1", port=8000, access_log=False)
 
-# ------------------- HANDLE OAUTH REDIRECT -------------------
-@app.get("/", response_class=HTMLResponse)
-async def handle_oauth_redirect(request: Request):
-    code = request.query_params.get("code")
-    if not code:
-        return HTMLResponse(content="❌ No code found in request. Please use /send-auth-email first.", status_code=400)
 
-    data = {
-        "code": code,
-        "client_id": CLIENT_ID,
-        "client_secret": CLIENT_SECRET,
-        "redirect_uri": REDIRECT_URI,
-        "grant_type": "authorization_code"
-    }
-
-    response = requests.post(TOKEN_URL, data=data)
-    tokens = response.json()
-
-    if "access_token" not in tokens:
-        return HTMLResponse(content=f"❌ Token exchange failed: {tokens}", status_code=500)
-
-    access_token = tokens["access_token"]
-    refresh_token = tokens.get("refresh_token", "NO_REFRESH_TOKEN_RECEIVED")
-
-    enc_access_token = fernet.encrypt(access_token.encode())
-    enc_refresh_token = fernet.encrypt(refresh_token.encode())
-
-    with open("encrypted_tokens.json", "w") as f:
-        json.dump({
-            "access_token": enc_access_token.decode(),
-            "refresh_token": enc_refresh_token.decode()
-        }, f)
-
-    print(f"✅ Tokens saved to encrypted_tokens.json and printed below:")
-    print(f"Access Token: {fernet.decrypt(enc_access_token).decode()}")
-    print(f"Refresh Token: {fernet.decrypt(enc_refresh_token).decode()}")
-
-    return HTMLResponse(content="""
-    ✅ Tokens exchanged and saved securely.<br>
-    You may stop the server now.
-    """, status_code=200)
+if __name__ == "__main__":
+    main()
